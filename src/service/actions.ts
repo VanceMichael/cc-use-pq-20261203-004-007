@@ -8,14 +8,20 @@ import { publishPrices } from "../offer/catalog.js";
 import type { PriceInput } from "../offer/catalog.js";
 import { acceptedQuote, confirmQuote, declineQuote, issueQuote } from "../offer/quotes.js";
 import type { Selection } from "../offer/quotes.js";
-import { beginVisit, cancelVisit, finishVisit, moveVisit, registerShift, scheduleVisit } from "../dispatch/calendar.js";
+import { assigned, beginVisit, cancelVisit, finishVisit, moveVisit, registerShift, scheduleVisit } from "../dispatch/calendar.js";
 import type { Shift, Window } from "../dispatch/calendar.js";
-import { consumeParts, holdParts, postMovement, releaseParts } from "../dispatch/materials.js";
+import { consumeParts, consumePositionParts, finalizeHold, holdParts, issueMaterial, postMovement, releaseParts } from "../dispatch/materials.js";
 import { recordEvidence } from "../field/evidence.js";
 import type { EvidenceInput } from "../field/evidence.js";
-import { acceptCompletion, confirmable, disputeCompletion, logWork, sendCompletion } from "../field/work.js";
+import { acceptCompletion, confirmable, currentCompletion, disputeCompletion, logWork, sendCompletion } from "../field/work.js";
 import type { WorkInput } from "../field/work.js";
-import { issueInvoice, settlePayment, settleRefund } from "../settlement/invoice.js";
+import {
+  allPositionsAccepted, authorizePositionDecision, checkPositionEvidence,
+  ensurePositionState, getPositionState, hasPositionSplit, recordPositionRework,
+  acceptPositionState, returnPositionState, requirePosition,
+} from "../field/positions.js";
+import type { ReworkInput } from "../field/positions.js";
+import { appendPositionSegment, issueInvoice, settlePayment, settleRefund } from "../settlement/invoice.js";
 import type { Payment } from "../settlement/invoice.js";
 import { addClaimNote, assessClaim, openClaim, resolveClaim, withheldTotal } from "../aftercare/claims.js";
 import type { ClaimInput } from "../aftercare/claims.js";
@@ -27,11 +33,32 @@ interface InvoiceKey { invoice: string }
 interface Why { reason: string }
 interface Digest { digest: string }
 
+interface PositionChoice { position?: string; positionId?: string; location?: string }
+
+interface MaterialIssueRequest {
+  id: string;
+  code: string;
+  quantity: number;
+  position: string;
+  sharedWith?: string[];
+  note?: string;
+}
+
+function chosenPosition(x: PositionChoice): string {
+  const value = x.position ?? x.positionId ?? x.location;
+  requireRule(typeof value === "string" && value.trim().length > 0, "INPUT", "缺少明确的位置编号", 400);
+  return value;
+}
+
 export interface ActionInputs {
   "price.publish": { id: string; effectiveAt: number; entries: PriceInput[] };
   "order.open": RequestInput;
   "order.cancel": OrderKey & Why;
-  "quote.issue": OrderKey & { id: string; validUntil: number; selections: Selection[] };
+  "quote.issue": OrderKey & {
+    id: string; validUntil: number;
+    positions?: Array<{ id: string; label: string }>;
+    selections: Selection[];
+  };
   "quote.confirm": OrderKey & Digest & { quote: string };
   "quote.decline": OrderKey & Why & { quote: string };
   "shift.register": Shift;
@@ -43,8 +70,16 @@ export interface ActionInputs {
   "evidence.record": VisitKey & EvidenceInput;
   "work.log": VisitKey & WorkInput;
   "work.send": VisitKey;
-  "work.object": VisitKey & Digest & Why;
-  "work.confirm": VisitKey & Digest;
+  "work.object": VisitKey & Digest & Why & PositionChoice;
+  "work.confirm": VisitKey & Digest & PositionChoice;
+  "work.position.confirm": VisitKey & Digest & PositionChoice;
+  "work.position.object": VisitKey & Digest & Why & PositionChoice;
+  "work.position.rework": VisitKey & ReworkInput & PositionChoice;
+  "work.sign": VisitKey & PositionChoice & Digest;
+  "work.return": VisitKey & PositionChoice & Digest & Why;
+  "work.rework": VisitKey & ReworkInput & PositionChoice;
+  "material.issue": VisitKey & MaterialIssueRequest;
+  "stock.issue": VisitKey & MaterialIssueRequest;
   "payment.record": InvoiceKey & { id: string; cents: number; channel: Payment["channel"] };
   "refund.record": InvoiceKey & { id: string; cents: number };
   "claim.open": OrderKey & ClaimInput;
@@ -75,6 +110,104 @@ function result<T>(subject: string, value: T) {
   return { subject, value };
 }
 
+function positionContext(s: State, visitId: string) {
+  const visit = found(s.calendar.visits[identifier(visitId, "预约号")], "预约");
+  const order = orderAt(s.orders, visit.orderId);
+  const quote = found(s.quotes[visit.quoteId], "确认报价");
+  return { visit, order, quote };
+}
+
+/** 按明确位置签收：该位置明细立即出账、起保、进入应收；全部位置办完再收拢工单。 */
+function confirmPosition(
+  s: State, visitId: string, positionValue: string, digest: string, stamp: Stamp,
+): Mutation<unknown> {
+  const { visit, order, quote } = positionContext(s, visitId);
+  const completion = authorizePositionDecision(
+    order, visit, currentCompletion(s.field, visit.id), digest, stamp.by,
+  );
+  const position = requirePosition(quote, positionValue);
+  const state = ensurePositionState(s.field.positions, visit.id, position);
+  acceptPositionState(state, stamp, completion.digest);
+
+  const travelAlreadyBilled = Object.values(s.invoices)
+    .some(invoice => invoice.orderId === order.id && invoice.lines.some(line => line.travel));
+  const carryTravel = !travelAlreadyBilled && quote.lines.some(line => line.price.kind === "travel");
+  const { invoice, added } = appendPositionSegment(s.invoices, order, quote, completion, {
+    position: position.id, label: position.label, digest: completion.digest, stamp, carryTravel,
+  });
+  if (!order.invoice) {
+    order.invoice = invoice.id;
+  }
+  state.invoiceLineIds = added.map(line => line.id);
+  state.carriedTravel = carryTravel && added.some(line => line.travel);
+
+  const used = new Map<string, number>();
+  for (const line of added) {
+    const quotedLine = quote.lines.find(item => item.id === line.id);
+    if (quotedLine?.price.kind === "part") {
+      used.set(line.id, line.units);
+    }
+  }
+  consumePositionParts(s.warehouse, visit, used, stamp);
+
+  const closed = allPositionsAccepted(s.field.positions, quote, visit.id);
+  if (closed) {
+    finishVisit(visit, stamp);
+    finalizeHold(s.warehouse, visit, stamp);
+    completeOrder(order, invoice.id, stamp);
+  }
+  return result(order.id, {
+    position: position.id,
+    label: position.label,
+    status: "accepted" as const,
+    digest: completion.digest,
+    invoice: invoice.id,
+    segment: invoice.segments.at(-1),
+    invoiceLines: added,
+    orderOutcome: order.outcome,
+    closed,
+  });
+}
+
+/** 单独退回需要整改的位置：保留原异议与旧摘要，不影响其他已签位置。 */
+function returnPosition(
+  s: State, visitId: string, positionValue: string, digest: string, reason: string, stamp: Stamp,
+): Mutation<unknown> {
+  const { visit, order, quote } = positionContext(s, visitId);
+  const completion = authorizePositionDecision(
+    order, visit, currentCompletion(s.field, visit.id), digest, stamp.by,
+  );
+  const position = requirePosition(quote, positionValue);
+  const state = ensurePositionState(s.field.positions, visit.id, position);
+  returnPositionState(state, stamp, completion.digest, reason);
+  return result(order.id, {
+    position: position.id,
+    label: position.label,
+    status: "returned" as const,
+    digest: completion.digest,
+    reason,
+    state,
+  });
+}
+
+/** 技师为被退回位置登记独立整改资料（凭证须挂在该位置的明细下）。 */
+function reworkPosition(
+  s: State, visitId: string, positionValue: string, input: ReworkInput, stamp: Stamp,
+): Mutation<unknown> {
+  const { visit, quote } = positionContext(s, visitId);
+  assigned(visit, stamp);
+  requireRule(visit.status === "onsite", "WORK_STAGE", "到场后才能登记整改资料");
+  const position = requirePosition(quote, positionValue);
+  const state = found(getPositionState(s.field.positions, visit.id, position.id), "该位置的退回记录");
+  requireRule(state.status === "returned", "REWORK_STAGE", "只有被退回的位置才能登记整改资料");
+  const lineIds = quote.lines
+    .filter(line => line.position === position.id && line.price.kind !== "travel")
+    .map(line => line.id);
+  checkPositionEvidence(s.evidence, visit.id, lineIds, input.evidenceIds ?? []);
+  const rework = recordPositionRework(state, input, stamp);
+  return result(visit.orderId, { position: position.id, rework, state });
+}
+
 export const handlers: Handlers = {
   "price.publish"(s, x, stamp) {
     return result(x.id, publishPrices(s.catalog, x.id, x.effectiveAt, x.entries, stamp));
@@ -89,7 +222,7 @@ export const handlers: Handlers = {
   },
   "quote.issue"(s, x, stamp) {
     const order = orderAt(s.orders, x.order);
-    return result(order.id, issueQuote(s.quotes, s.catalog, order, x.id, x.validUntil, x.selections, stamp));
+    return result(order.id, issueQuote(s.quotes, s.catalog, order, x.id, x.validUntil, x.selections, stamp, x.positions));
   },
   "quote.confirm"(s, x, stamp) {
     const order = orderAt(s.orders, x.order);
@@ -128,6 +261,10 @@ export const handlers: Handlers = {
   },
   "evidence.record"(s, x, stamp) {
     const { order, visit, quote } = visitContext(s, x.visit);
+    const line = found(quote.lines.find(item => item.id === x.lineId), "报价明细");
+    const signed = getPositionState(s.field.positions, visit.id, line.position);
+    requireRule(!signed || signed.status !== "accepted",
+      "POSITION_FROZEN", "已签收位置的凭证已锁定，整改凭证请登记到退回位置");
     return result(order.id, recordEvidence(s.evidence, visit, quote, x, stamp));
   },
   "work.log"(s, x, stamp) {
@@ -139,11 +276,21 @@ export const handlers: Handlers = {
     return result(order.id, sendCompletion(s.field, visit, quote, stamp));
   },
   "work.object"(s, x, stamp) {
+    if (x.position !== undefined || x.positionId !== undefined || x.location !== undefined) {
+      return returnPosition(s, x.visit, chosenPosition(x), x.digest, x.reason, stamp);
+    }
     const { order, visit } = visitContext(s, x.visit);
+    requireRule(!hasPositionSplit(s.field.positions, visit.id),
+      "POSITION_SPLIT", "该完工单已按位置处理，请对具体位置发起退回");
     return result(order.id, disputeCompletion(s.field, order, visit, x.digest, x.reason, stamp));
   },
   "work.confirm"(s, x, stamp) {
+    if (x.position !== undefined || x.positionId !== undefined || x.location !== undefined) {
+      return confirmPosition(s, x.visit, chosenPosition(x), x.digest, stamp);
+    }
     const { order, visit, quote } = visitContext(s, x.visit);
+    requireRule(!hasPositionSplit(s.field.positions, visit.id),
+      "POSITION_SPLIT", "该完工单已按位置签收，请逐位置确认，不能整单覆盖");
     const completion = confirmable(s.field, order, visit, x.digest, stamp);
     acceptCompletion(completion, stamp);
     const invoice = issueInvoice(s.invoices, order, quote, completion, stamp);
@@ -156,6 +303,36 @@ export const handlers: Handlers = {
     consumeParts(s.warehouse, visit, used, stamp);
     completeOrder(order, invoice.id, stamp);
     return result(order.id, invoice);
+  },
+  "work.position.confirm"(s, x, stamp) {
+    return confirmPosition(s, x.visit, chosenPosition(x), x.digest, stamp);
+  },
+  "work.position.object"(s, x, stamp) {
+    return returnPosition(s, x.visit, chosenPosition(x), x.digest, x.reason, stamp);
+  },
+  "work.position.rework"(s, x, stamp) {
+    return reworkPosition(s, x.visit, chosenPosition(x), x, stamp);
+  },
+  "work.sign"(s, x, stamp) {
+    return confirmPosition(s, x.visit, chosenPosition(x), x.digest, stamp);
+  },
+  "work.return"(s, x, stamp) {
+    return returnPosition(s, x.visit, chosenPosition(x), x.digest, x.reason, stamp);
+  },
+  "work.rework"(s, x, stamp) {
+    return reworkPosition(s, x.visit, chosenPosition(x), x, stamp);
+  },
+  "material.issue"(s, x, stamp) {
+    const { order, visit, quote } = visitContext(s, x.visit);
+    requirePosition(quote, x.position);
+    const issue = issueMaterial(s.warehouse, { ...x, visit }, stamp);
+    return result(order.id, issue);
+  },
+  "stock.issue"(s, x, stamp) {
+    const { order, visit, quote } = visitContext(s, x.visit);
+    requirePosition(quote, x.position);
+    const issue = issueMaterial(s.warehouse, { ...x, visit }, stamp);
+    return result(order.id, issue);
   },
   "payment.record"(s, x, stamp) {
     const invoice = found(s.invoices[identifier(x.invoice)], "账单");

@@ -28,8 +28,8 @@ export function openClaim(
   book: ClaimBook, order: Order, invoice: Invoice, input: ClaimInput, stamp: Stamp,
 ): Claim {
   authorizeCustomer(order, stamp.by);
-  requireRule(order.outcome === "completed" && order.invoice === invoice.id,
-    "CLAIM_ORDER", "只有已结算的本人工单可发起售后");
+  requireRule(order.invoice === invoice.id,
+    "CLAIM_ORDER", "工单尚未出账，已签收位置出账后才可发起售后");
   const id = identifier(input.id, "售后单号");
   const lineId = identifier(input.lineId, "账单明细");
   const line = found(invoice.lines.find(item => item.id === lineId), "账单明细");
@@ -45,7 +45,8 @@ export function openClaim(
     issue: text(input.issue, "售后问题", 800), sha256: input.sha256, opened: stamp, messages: [],
   };
   if (input.kind === "warranty") {
-    const until = invoice.billed.at + millis(line.warrantyDays);
+    const billedAt = line.billedAt ?? invoice.billed.at;
+    const until = billedAt + millis(line.warrantyDays);
     requireRule(line.warrantyDays > 0 && stamp.at < until, "WARRANTY_ENDED", "该项目没有适用的在保期限");
     claim.coveredUntil = until;
   }

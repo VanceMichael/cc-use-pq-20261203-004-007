@@ -7,6 +7,8 @@ import { distinct, fingerprint, found, identifier, integer, requireRule, text } 
 import type { Stamp } from "../domain/shared.js";
 import { authorizeCustomer } from "../intake/orders.js";
 import type { Order } from "../intake/orders.js";
+import { getPositionState, returnedDigests } from "./positions.js";
+import type { PositionBook } from "./positions.js";
 
 export interface WorkInput {
   lineId: string;
@@ -29,6 +31,8 @@ export interface Completion {
 export interface FieldBook {
   actual: Record<string, Record<string, ExecutedLine>>;
   completion: Record<string, Completion[]>;
+  /** 按位置的签收/退回/整改台账，键为预约号 -> 位置编号 */
+  positions: PositionBook;
 }
 
 function requiredEvidence(kind: string, quantity: number): EvidenceKind[] {
@@ -45,9 +49,14 @@ export function logWork(
   requireRule(visit.status === "onsite", "WORK_STAGE", "到场后才能填写施工记录");
   requireRule(visit.quoteId === quote.id, "WORK_QUOTE", "预约与施工报价不一致");
   const latest = currentCompletion(book, visit.id);
-  requireRule(!latest || latest.objections.length > 0, "WORK_CONFIRMATION", "待确认的完工单不能直接修改");
+  const revisable = !latest || latest.objections.length > 0
+    || returnedDigests(book.positions, visit.id).has(latest.digest);
+  requireRule(revisable, "WORK_CONFIRMATION", "待确认的完工单不能直接修改");
   const lineId = identifier(input.lineId, "施工明细");
   const line = found(quote.lines.find(item => item.id === lineId), "报价明细");
+  const signed = getPositionState(book.positions, visit.id, line.position);
+  requireRule(!signed || signed.status !== "accepted",
+    "POSITION_FROZEN", "已签收位置的施工记录与凭证已锁定，整改只能针对退回位置");
   const quantity = integer(input.quantity, "实际数量", 0, line.quantity);
   const outcome = text(input.outcome, "施工情况", 800);
   requireRule(input.evidenceIds.length <= 30, "EVIDENCE_LIMIT", "施工凭证数量过多", 400);
@@ -64,7 +73,9 @@ export function sendCompletion(book: FieldBook, visit: Visit, quote: Quote, stam
   requireRule(visit.status === "onsite", "WORK_STAGE", "只有现场施工记录可以提交完工");
   const versions = book.completion[visit.id] ?? [];
   const latest = versions.at(-1);
-  requireRule(!latest || latest.objections.length > 0, "WORK_CONFIRMATION", "已有待确认的完工单");
+  const reopenedByPosition = latest ? returnedDigests(book.positions, visit.id).has(latest.digest) : false;
+  requireRule(!latest || latest.objections.length > 0 || reopenedByPosition,
+    "WORK_CONFIRMATION", "已有待确认的完工单");
   const executed = book.actual[visit.id] ?? {};
   const lines = quote.lines.map(line => found(executed[line.id], "项目施工记录：" + line.id));
   distinct(lines.flatMap(line => line.evidenceIds), "施工单的凭证号");

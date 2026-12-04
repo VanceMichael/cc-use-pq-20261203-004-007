@@ -5,16 +5,30 @@ import type { Catalog, Price } from "./catalog.js";
 import { distinct, fingerprint, found, identifier, integer, requireRule, role, text, total } from "../domain/shared.js";
 import type { Stamp } from "../domain/shared.js";
 
+export interface Position {
+  id: string;
+  label: string;
+}
+export interface PositionInput {
+  id: string;
+  label: string;
+}
+export const DEFAULT_POSITION: Position = { id: "site", label: "上门现场" };
+export const VISIT_POSITION = "visit";
+
 export interface Selection {
   code: string;
   quantity: number;
   scope: string;
+  /** 明确的施工位置编号；缺省时归入报价的默认位置或整次上门费 */
+  position?: string;
 }
 export interface QuoteLine {
   id: string;
   price: Price;
   quantity: number;
   scope: string;
+  position: string;
   totalCents: number;
 }
 export interface Quote {
@@ -22,6 +36,7 @@ export interface Quote {
   orderId: string;
   version: number;
   sheetId: string;
+  positions: Position[];
   lines: QuoteLine[];
   totalCents: number;
   durationMinutes: number;
@@ -34,10 +49,27 @@ export interface Quote {
 }
 export type QuoteBook = Record<string, Quote>;
 
-function buildLines(order: Order, catalog: Catalog, selections: Selection[], stamp: Stamp) {
+export function normalizePositions(input: PositionInput[] | undefined): Position[] {
+  if (input === undefined) {
+    return [{ ...DEFAULT_POSITION }];
+  }
+  requireRule(Array.isArray(input) && input.length >= 1 && input.length <= 20,
+    "POSITION_COUNT", "报价位置数量不正确", 400);
+  const positions = input.map(item => ({
+    id: identifier(item.id, "位置编号"),
+    label: text(item.label, "位置名称", 40),
+  }));
+  distinct(positions.map(item => item.id), "位置编号");
+  return positions;
+}
+
+function buildLines(
+  order: Order, catalog: Catalog, selections: Selection[], positions: Position[], stamp: Stamp,
+) {
   const sheet = currentPrices(catalog, stamp.at);
   requireRule(selections.length > 0 && selections.length <= 80, "QUOTE_LINES", "报价明细数量不正确", 400);
   distinct(selections.map(s => s.code), "报价价目");
+  const positionIds = new Set(positions.map(p => p.id));
   const lines = selections.map(s => {
     const price = found(sheet.prices[identifier(s.code, "价目编号")], "价目");
     requireRule(
@@ -45,11 +77,21 @@ function buildLines(order: Order, catalog: Catalog, selections: Selection[], sta
       "WRONG_CATEGORY", "报价项目不属于当前维修类别", 400,
     );
     const quantity = integer(s.quantity, "报价数量", price.minQuantity, price.maxQuantity);
+    let position: string;
+    if (s.position !== undefined) {
+      position = identifier(s.position, "位置编号");
+      requireRule(positionIds.has(position), "POSITION_UNKNOWN", "报价明细引用了未登记的位置：" + position, 400);
+    } else if (price.kind === "travel") {
+      position = VISIT_POSITION;
+    } else {
+      position = positions[0]!.id;
+    }
     return {
       id: price.code,
       price: { ...price },
       quantity,
       scope: text(s.scope, "施工范围"),
+      position,
       totalCents: total([price.cents * quantity]),
     };
   });
@@ -67,6 +109,7 @@ export function issueQuote(
   validUntil: number,
   selections: Selection[],
   stamp: Stamp,
+  positionsInput?: PositionInput[],
 ): Quote {
   role(stamp.by, "desk");
   ensureOpen(order);
@@ -75,12 +118,14 @@ export function issueQuote(
   requireRule(!order.liveVisit, "VISIT_EXISTS", "已预约工单不可改报价");
   integer(validUntil, "报价有效期", stamp.at + 1, stamp.at + 30 * 86_400_000);
   const prior = quoteHistory(book, order.id);
-  const { lines, sheetId } = buildLines(order, catalog, selections, stamp);
+  const positions = normalizePositions(positionsInput);
+  const { lines, sheetId } = buildLines(order, catalog, selections, positions, stamp);
   const terms = {
     id,
     orderId: order.id,
     version: (prior[0]?.version ?? 0) + 1,
     sheetId,
+    positions,
     lines,
     totalCents: total(lines.map(line => line.totalCents)),
     durationMinutes: total(lines.map(line => line.quantity * line.price.minutes), "预计工时"),

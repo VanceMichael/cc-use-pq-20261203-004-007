@@ -17,6 +17,9 @@ const id = { id: S } as const;
 const window = { start: N, end: N } as const;
 const receipt = { invoice: S, id: S, cents: N } as const;
 const material = { area: S, code: S } as const;
+const positionChoice = { "position?": S, "positionId?": S, "location?": S } as const;
+const reworkShape = { id: S, note: S, "evidenceIds?": [S] } as const;
+const materialIssueShape = { id: S, code: S, quantity: N, position: S, "sharedWith?": [S], "note?": S } as const;
 const shapes = {
   "price.publish": {
     ...id, effectiveAt: N,
@@ -28,7 +31,11 @@ const shapes = {
     location: { area: S, site: S, accessNote: S },
   },
   "order.cancel": { ...order, ...why },
-  "quote.issue": { ...order, ...id, validUntil: N, selections: [{ code: S, quantity: N, scope: S }] },
+  "quote.issue": {
+    ...order, ...id, validUntil: N,
+    "positions?": [{ id: S, label: S }],
+    selections: [{ code: S, quantity: N, scope: S, "position?": S }],
+  },
   "quote.confirm": { ...order, ...digest, quote: S },
   "quote.decline": { ...order, ...why, quote: S },
   "shift.register": { ...id, ...window, employee: S, area: S, categories: [S] },
@@ -40,8 +47,16 @@ const shapes = {
   "evidence.record": { ...visit, ...id, ...note, lineId: S, kind: S, sha256: S },
   "work.log": { ...visit, lineId: S, quantity: N, evidenceIds: [S], outcome: S },
   "work.send": { ...visit },
-  "work.object": { ...visit, ...digest, ...why },
-  "work.confirm": { ...visit, ...digest },
+  "work.object": { ...visit, ...positionChoice, ...digest, ...why },
+  "work.confirm": { ...visit, ...positionChoice, ...digest },
+  "work.position.confirm": { ...visit, ...positionChoice, ...digest },
+  "work.position.object": { ...visit, ...positionChoice, ...digest, ...why },
+  "work.position.rework": { ...visit, ...reworkShape, ...positionChoice },
+  "work.sign": { ...visit, ...positionChoice, ...digest },
+  "work.return": { ...visit, ...positionChoice, ...digest, ...why },
+  "work.rework": { ...visit, ...reworkShape, ...positionChoice },
+  "material.issue": { ...visit, ...materialIssueShape },
+  "stock.issue": { ...visit, ...materialIssueShape },
   "payment.record": { ...receipt, channel: S },
   "refund.record": { ...receipt },
   "claim.open": { ...order, ...id, lineId: S, kind: S, issue: S, sha256: S },

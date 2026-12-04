@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { resolve } from "node:path";
 import { demo } from "./demo.js";
+import { demoSplit } from "./demo-split.js";
 import { integer, requireRule } from "./domain/shared.js";
 import { repairServer } from "./http/server.js";
 import { Ledger } from "./persistence/database.js";
@@ -9,13 +10,14 @@ import { reconcile } from "./operations/reconcile.js";
 async function main(argv: string[]): Promise<void> {
   const [mode, database, portText, ...extra] = argv;
   requireRule(extra.length === 0, "ARGS", "多余的命令参数", 400);
-  if (mode === "demo") {
+  if (mode === "demo" || mode === "demo-split") {
     requireRule(!database, "ARGS", "演示使用临时数据库，无需传入路径", 400);
-    console.log(JSON.stringify(await demo(), null, 2));
+    const result = mode === "demo" ? await demo() : await demoSplit();
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   requireRule(mode === "serve" || mode === "reconcile", "ARGS",
-    "用法：serve [数据库] [端口]、reconcile 数据库，或 demo", 400);
+    "用法：serve [数据库] [端口]、reconcile 数据库、demo（整单流程）或 demo-split（多位置分签流程）", 400);
   if (mode === "reconcile") {
     const db = new Ledger(resolve(database ?? "repairs.sqlite"));
     try {

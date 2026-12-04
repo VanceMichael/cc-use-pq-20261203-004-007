@@ -26,10 +26,35 @@ export function emptyState(): State {
     orders: {},
     quotes: {},
     calendar: { shifts: {}, visits: {} },
-    warehouse: { counts: {}, holds: {}, movements: [] },
+    warehouse: { counts: {}, holds: {}, movements: [], issues: [] },
     evidence: {},
-    field: { actual: {}, completion: {} },
+    field: { actual: {}, completion: {}, positions: {} },
     invoices: {},
     claims: {},
+  };
+}
+
+/** 读取持久化 JSON 时补齐后续版本新增的集合，避免旧快照缺少字段。 */
+export function hydrateState(raw: unknown): State {
+  const s = (raw ?? {}) as Partial<State>;
+  return {
+    catalog: s.catalog ?? {},
+    orders: s.orders ?? {},
+    quotes: s.quotes ?? {},
+    calendar: s.calendar ?? { shifts: {}, visits: {} },
+    warehouse: {
+      counts: s.warehouse?.counts ?? {},
+      holds: s.warehouse?.holds ?? {},
+      movements: s.warehouse?.movements ?? [],
+      issues: s.warehouse?.issues ?? [],
+    },
+    evidence: s.evidence ?? {},
+    field: {
+      actual: s.field?.actual ?? {},
+      completion: s.field?.completion ?? {},
+      positions: s.field?.positions ?? {},
+    },
+    invoices: s.invoices ?? {},
+    claims: s.claims ?? {},
   };
 }

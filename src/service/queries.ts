@@ -10,6 +10,7 @@ import { stockBalance } from "../dispatch/materials.js";
 import { evidenceForVisit } from "../field/evidence.js";
 import { invoiceBalance } from "../settlement/invoice.js";
 import { claimsForOrder, withheldTotal } from "../aftercare/claims.js";
+import { buildPositionBoard } from "../operations/position-board.js";
 import type { Ledger } from "../persistence/database.js";
 import type { State } from "../persistence/state.js";
 
@@ -36,6 +37,7 @@ export function orderDetail(ledger: Ledger, id: string, actor: Actor) {
       revision, order: { id: order.id, location: order.location, issue: order.issue, asset: order.asset },
       visits: [visit], workScope: quote.lines.map(item => ({ id: item.id, scope: item.scope, units: item.quantity })),
       evidence: evidenceForVisit(state.evidence, visit.id), records: state.field.actual[visit.id] ?? {},
+      positions: buildPositionBoard(state, order),
     };
   }
   const invoice = order.invoice ? state.invoices[order.invoice] : undefined;
@@ -48,7 +50,15 @@ export function orderDetail(ledger: Ledger, id: string, actor: Actor) {
     })),
     invoice, balance: invoice ? invoiceBalance(invoice, withheld) : undefined,
     claims: claimsForOrder(state.claims, order.id),
+    positions: buildPositionBoard(state, order),
   };
+}
+
+export function positionBoardQuery(ledger: Ledger, id: string, actor: Actor) {
+  const { revision, value: state } = ledger.read();
+  const order = orderAt(state.orders, id);
+  readAllowed(state, order, actor);
+  return { revision, ...buildPositionBoard(state, order) };
 }
 
 export function publicPrices(ledger: Ledger, category: string) {
@@ -88,6 +98,7 @@ export function warehouseView(ledger: Ledger, area: string, code: string, actor:
   return {
     revision, ...stockBalance(warehouse, area, code),
     movements: warehouse.movements.filter(item => item.area === area && item.code === code),
+    issues: warehouse.issues.filter(item => item.area === area && item.code === code),
     reservations: Object.values(warehouse.holds)
       .filter(hold => hold.area === area && hold.items.some(item => item.code === code))
       .map(hold => ({
@@ -103,11 +114,13 @@ export function cashStatement(ledger: Ledger, start: number, end: number, actor:
   const { revision, value: { invoices } } = ledger.read();
   const inside = (time: number) => start <= time && time < end;
   const rows = Object.values(invoices).flatMap(invoice => {
-    const billed = inside(invoice.billed.at) ? invoice.originalCents : 0;
+    const billed = total(invoice.lines
+      .filter(line => inside(line.billedAt ?? invoice.billed.at))
+      .map(line => line.cents));
     const paid = total(invoice.payments.filter(x => inside(x.stamp.at)).map(x => x.cents));
     const refunded = total(invoice.refunds.filter(x => inside(x.stamp.at)).map(x => x.cents));
     const credits = total(invoice.credits.filter(x => inside(x.stamp.at)).map(x => x.cents));
-    if (!inside(invoice.billed.at) && !paid && !refunded && !credits) {
+    if (!billed && !paid && !refunded && !credits) {
       return [];
     }
     return [{ invoice: invoice.id, billed, paid, refunded, credits, cash: paid - refunded }];

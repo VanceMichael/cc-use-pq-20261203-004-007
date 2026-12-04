@@ -10,7 +10,8 @@
     "build": "node ./node_modules/typescript/bin/tsc -p tsconfig.json",
     "test": "npm run build && node --disable-warning=ExperimentalWarning --test dist/tests/*.test.js",
     "start": "node --disable-warning=ExperimentalWarning dist/src/cli.js serve",
-    "acceptance": "node --disable-warning=ExperimentalWarning dist/src/cli.js demo"
+    "acceptance": "node --disable-warning=ExperimentalWarning dist/src/cli.js demo",
+    "acceptance:split": "node --disable-warning=ExperimentalWarning dist/src/cli.js demo-split"
   },
   "devDependencies": {
     "@types/node": "22.15.3",

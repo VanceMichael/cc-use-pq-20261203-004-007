@@ -1,6 +1,7 @@
-import { found, identifier, integer, requireRule, role, text, total } from "../domain/shared.js";
+import { distinct, found, identifier, integer, requireRule, role, text, total } from "../domain/shared.js";
 import type { Stamp } from "../domain/shared.js";
 import type { Quote } from "../offer/quotes.js";
+import { assigned } from "./calendar.js";
 import type { Visit } from "./calendar.js";
 
 export interface InventoryItem {
@@ -8,11 +9,17 @@ export interface InventoryItem {
   code: string;
   onHand: number;
 }
+export interface StockHoldItem {
+  code: string;
+  quantity: number;
+  /** 累计已实际扣减库存的数量（含提前领用与分位置签收结算） */
+  used?: number;
+}
 export interface StockHold {
   visitId: string;
   quoteId: string;
   area: string;
-  items: Array<{ code: string; quantity: number; used?: number }>;
+  items: StockHoldItem[];
   state: "held" | "released" | "consumed";
   opened: Stamp;
   closed?: Stamp;
@@ -25,10 +32,24 @@ export interface Movement {
   reason: string;
   stamp: Stamp;
 }
+export interface MaterialIssue {
+  id: string;
+  visitId: string;
+  area: string;
+  code: string;
+  quantity: number;
+  /** 实际领用时归属的位置 */
+  position: string;
+  /** 与该件材料共用的其他位置 */
+  sharedWith: string[];
+  note: string;
+  stamp: Stamp;
+}
 export interface Warehouse {
   counts: Record<string, InventoryItem>;
   holds: Record<string, StockHold>;
   movements: Movement[];
+  issues: MaterialIssue[];
 }
 function key(area: string, code: string): string {
   return area + ":" + code;
@@ -38,7 +59,9 @@ export function stockBalance(stock: Warehouse, area: string, code: string) {
   const onHand = stock.counts[key(area, code)]?.onHand ?? 0;
   const held = total(Object.values(stock.holds)
     .filter(hold => hold.area === area && hold.state === "held")
-    .flatMap(hold => hold.items.filter(item => item.code === code).map(item => item.quantity)), "已预留库存");
+    .flatMap(hold => hold.items
+      .filter(item => item.code === code)
+      .map(item => Math.max(item.quantity - (item.used ?? 0), 0))), "已预留库存");
   return { area, code, onHand, held, available: onHand - held };
 }
 
@@ -109,4 +132,102 @@ export function consumeParts(
   hold.state = "consumed";
   hold.closed = stamp;
   return hold;
+}
+
+export interface MaterialIssueInput {
+  id: string;
+  visit: Visit;
+  code: string;
+  quantity: number;
+  position: string;
+  sharedWith?: string[];
+  note?: string;
+}
+
+/**
+ * 技师明确登记一件材料的实际领用时间。登记即扣减库存并留下流水；
+ * 同一件材料被多个位置共用时，只在此处扣一次，后续位置签收按已扣数量核销。
+ */
+export function issueMaterial(stock: Warehouse, input: MaterialIssueInput, stamp: Stamp): MaterialIssue {
+  const visit = input.visit;
+  assigned(visit, stamp);
+  requireRule(visit.status === "onsite", "MATERIAL_STAGE", "只有到场施工阶段才能登记材料领用");
+  const id = identifier(input.id, "领用记录号");
+  requireRule(!stock.issues.some(item => item.id === id), "MATERIAL_ISSUE_EXISTS", "材料领用记录号已使用");
+  const code = identifier(input.code, "材料编号");
+  const quantity = integer(input.quantity, "领用数量", 1, 1_000_000);
+  const position = identifier(input.position, "位置编号");
+  const sharedWith = (input.sharedWith ?? []).map(value => identifier(value, "共用位置"));
+  distinct(sharedWith, "共用位置");
+  const note = input.note === undefined ? "材料实际领用" : text(input.note, "领用说明", 200);
+  const hold = found(stock.holds[visit.id], "预约库存预留");
+  requireRule(hold.state === "held", "HOLD_STATE", "预留库存已关闭，不能再登记领用");
+  const item = found(hold.items.find(entry => entry.code === code), "预留材料：" + code);
+  const issued = total(
+    stock.issues.filter(entry => entry.visitId === visit.id && entry.code === code).map(entry => entry.quantity),
+    "已领用数量",
+  );
+  requireRule(issued + quantity <= item.quantity, "MATERIAL_QTY", "累计领用数量不能超过报价预留数量");
+  const entry = found(stock.counts[key(hold.area, code)], "材料库存");
+  requireRule(entry.onHand >= quantity, "STOCK_RECONCILE", "库存账与实物不一致");
+  entry.onHand -= quantity;
+  stock.movements.push({
+    area: hold.area, code, amount: -quantity, after: entry.onHand,
+    reason: "材料领用 " + id, stamp,
+  });
+  item.used = (item.used ?? 0) + quantity;
+  const issue: MaterialIssue = {
+    id, visitId: visit.id, area: hold.area, code, quantity, position, sharedWith, note, stamp,
+  };
+  stock.issues.push(issue);
+  return issue;
+}
+
+/**
+ * 按位置签收结算材料：只补扣“本次确认数量”超出此前已领用/已结算的差额，
+ * 已通过 issueMaterial 扣过的共用材料不会再次扣库存。
+ */
+export function consumePositionParts(
+  stock: Warehouse, visit: Visit, quantities: ReadonlyMap<string, number>, stamp: Stamp,
+): StockHold {
+  const hold = found(stock.holds[visit.id], "预约库存预留");
+  requireRule(hold.state === "held", "HOLD_STATE", "预留库存已关闭");
+  for (const code of quantities.keys()) {
+    const item = found(hold.items.find(entry => entry.code === code), "预留材料：" + code);
+    const target = integer(quantities.get(code) ?? 0, "结算材料数量", 0, item.quantity);
+    const already = item.used ?? 0;
+    if (target > already) {
+      const delta = target - already;
+      const entry = found(stock.counts[key(hold.area, code)], "材料库存");
+      requireRule(entry.onHand >= delta, "STOCK_RECONCILE", "库存账与预留不一致");
+      entry.onHand -= delta;
+      stock.movements.push({
+        area: hold.area, code, amount: -delta, after: entry.onHand, reason: visit.id, stamp,
+      });
+      item.used = target;
+    }
+  }
+  return hold;
+}
+
+/** 最后一个位置办完时收拢预留：不再补扣，只把预留标记为已消耗。 */
+export function finalizeHold(stock: Warehouse, visit: Visit, stamp: Stamp): StockHold {
+  const hold = found(stock.holds[visit.id], "预约库存预留");
+  if (hold.state === "consumed") {
+    return hold;
+  }
+  requireRule(hold.state === "held", "HOLD_STATE", "预留库存已关闭");
+  for (const item of hold.items) {
+    item.used ??= 0;
+  }
+  hold.state = "consumed";
+  hold.closed = stamp;
+  return hold;
+}
+
+/** 该预约下的材料领用记录（按时间排序）。 */
+export function issuesForVisit(stock: Warehouse, visitId: string): MaterialIssue[] {
+  return stock.issues
+    .filter(item => item.visitId === visitId)
+    .sort((a, b) => a.stamp.at - b.stamp.at || a.id.localeCompare(b.id));
 }

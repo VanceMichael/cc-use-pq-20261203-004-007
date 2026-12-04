@@ -3,7 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { integer, requireRule, RuleError } from "../domain/shared.js";
 import type { Ledger } from "../persistence/database.js";
 import { handlers } from "../service/actions.js";
-import { cashStatement, offeredVisits, orderDetail, orderJournal, publicPrices, warehouseView } from "../service/queries.js";
+import { cashStatement, offeredVisits, orderDetail, orderJournal, positionBoardQuery, publicPrices, warehouseView } from "../service/queries.js";
 import { roster } from "../dispatch/roster.js";
 import { finalDossier } from "../operations/dossier.js";
 import { deskQueue } from "../operations/worklist.js";
@@ -87,6 +87,11 @@ async function route(req: IncomingMessage, res: ServerResponse, db: Ledger): Pro
     }
     if (suffix === "dossier") {
       send(res, 200, finalDossier(db, id, actor));
+      return;
+    }
+    if (suffix === "positions" || suffix === "position" || suffix === "locations") {
+      const board = positionBoardQuery(db, id, actor);
+      send(res, 200, { ...board, positions: board.positions, locations: board.positions });
       return;
     }
     if (suffix === "history") {

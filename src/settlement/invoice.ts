@@ -8,10 +8,16 @@ export interface InvoiceLine {
   id: string;
   label: string;
   scope: string;
+  /** 所属施工位置编号；整次上门费为 visit */
+  position: string;
+  positionLabel: string;
   centsPerUnit: number;
   units: number;
   cents: number;
   warrantyDays: number;
+  /** 该明细随位置签收出账的时刻，也是质保起算点 */
+  billedAt: number;
+  travel?: boolean;
 }
 export interface Payment {
   id: string;
@@ -32,12 +38,24 @@ export interface Refund {
   cents: number;
   stamp: Stamp;
 }
+export interface InvoiceSegment {
+  kind: "whole" | "position";
+  /** whole 段为 "all"；position 段为位置编号 */
+  position: string;
+  label: string;
+  digest: string;
+  accepted: Stamp;
+  lineIds: string[];
+  /** 该段是否承担了整次上门费（仅第一个签收位置为 true） */
+  carriedTravel: boolean;
+}
 export interface Invoice {
   id: string;
   orderId: string;
   quoteId: string;
   completionDigest: string;
   lines: InvoiceLine[];
+  segments: InvoiceSegment[];
   billed: Stamp;
   originalCents: number;
   payments: Payment[];
@@ -45,6 +63,27 @@ export interface Invoice {
   refunds: Refund[];
 }
 export type InvoiceBook = Record<string, Invoice>;
+
+function lineFromPerformed(
+  quote: Quote, performed: Completion["lines"][number], billedAt: number,
+): InvoiceLine {
+  const quoted = found(quote.lines.find(line => line.id === performed.lineId), "结算明细");
+  const price = quoted.price;
+  const position = quote.positions.find(item => item.id === quoted.position);
+  return {
+    id: performed.lineId,
+    label: price.label,
+    scope: quoted.scope,
+    position: quoted.position,
+    positionLabel: position?.label ?? quoted.scope,
+    centsPerUnit: price.cents,
+    units: performed.quantity,
+    cents: total([price.cents * performed.quantity]),
+    warrantyDays: price.warrantyDays,
+    billedAt,
+    travel: price.kind === "travel",
+  };
+}
 
 export function issueInvoice(
   book: InvoiceBook, order: Order, quote: Quote, completion: Completion, stamp: Stamp,
@@ -60,20 +99,75 @@ export function issueInvoice(
     if (!performed.quantity) {
       continue;
     }
-    const price = quoted.price;
-    lines.push({
-      id: performed.lineId, label: price.label, scope: quoted.scope, centsPerUnit: price.cents,
-      units: performed.quantity, cents: total([price.cents * performed.quantity]),
-      warrantyDays: price.warrantyDays,
-    });
+    lines.push(lineFromPerformed(quote, performed, stamp.at));
   }
   const invoice: Invoice = {
     id, orderId: order.id, quoteId: quote.id, completionDigest: completion.digest, lines,
+    segments: [{
+      kind: "whole", position: "all", label: "整单确认", digest: completion.digest,
+      accepted: stamp, lineIds: lines.map(line => line.id),
+      carriedTravel: lines.some(line => line.travel),
+    }],
     billed: stamp, originalCents: total(lines.map(line => line.cents)),
     credits: [], payments: [], refunds: [],
   };
   book[id] = invoice;
   return invoice;
+}
+
+export interface PositionSegmentInput {
+  position: string;
+  label: string;
+  digest: string;
+  stamp: Stamp;
+  carryTravel: boolean;
+}
+
+/**
+ * 按位置签收时把该位置的实际明细追加到同一张工单账单。
+ * 账单在第一个位置签收时即建立，已签位置立刻进入应收与质保；
+ * 每个报价明细只允许出账一次，上门费只随第一个签收位置出账。
+ */
+export function appendPositionSegment(
+  book: InvoiceBook, order: Order, quote: Quote, completion: Completion, segment: PositionSegmentInput,
+): { invoice: Invoice; added: InvoiceLine[] } {
+  let invoice = book[order.id];
+  if (!invoice) {
+    invoice = {
+      id: order.id, orderId: order.id, quoteId: quote.id, completionDigest: segment.digest,
+      lines: [], segments: [], billed: segment.stamp, originalCents: 0,
+      credits: [], payments: [], refunds: [],
+    };
+    book[order.id] = invoice;
+  }
+  requireRule(invoice.quoteId === quote.id, "INVOICE_SOURCE", "账单与确认报价不配套");
+  const ownLineIds = new Set(
+    quote.lines.filter(line => line.position === segment.position && line.price.kind !== "travel").map(line => line.id),
+  );
+  const travel = quote.lines.find(line => line.price.kind === "travel");
+  if (segment.carryTravel && travel) {
+    ownLineIds.add(travel.id);
+  }
+  const added: InvoiceLine[] = [];
+  for (const performed of completion.lines) {
+    if (!ownLineIds.has(performed.lineId) || !performed.quantity) {
+      continue;
+    }
+    requireRule(!invoice.lines.some(line => line.id === performed.lineId),
+      "LINE_BILLED", "明细 " + performed.lineId + " 已出账，不能重复计费");
+    const line = lineFromPerformed(quote, performed, segment.stamp.at);
+    invoice.lines.push(line);
+    added.push(line);
+  }
+  requireRule(added.length > 0, "SEGMENT_EMPTY", "该位置没有可计费的实际项目");
+  invoice.originalCents = total(invoice.lines.map(line => line.cents));
+  invoice.completionDigest = segment.digest;
+  invoice.segments.push({
+    kind: "position", position: segment.position, label: segment.label, digest: segment.digest,
+    accepted: segment.stamp, lineIds: added.map(line => line.id),
+    carriedTravel: segment.carryTravel && added.some(line => line.travel),
+  });
+  return { invoice, added };
 }
 
 export function lineNet(invoice: Invoice, id: string): number {

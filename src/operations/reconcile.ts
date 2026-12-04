@@ -58,6 +58,16 @@ function checkVisit(state: State, visit: Visit, out: Finding[]): void {
     "HOLD_TERMS", id, "库存预留未覆盖报价材料与数量");
   }
   const versions = state.field.completion[id] ?? [];
+  const positionBook = state.field.positions[id] ?? {};
+  const returnDigests = new Set<string>();
+  for (const positionState of Object.values(positionBook)) {
+    for (const decision of positionState.decisions) {
+      if (decision.kind === "return") {
+        returnDigests.add(decision.digest);
+      }
+    }
+  }
+  const splitSettled = Boolean(quote && quote.positions.every(p => positionBook[p.id]?.status === "accepted"));
   for (const [index, version] of versions.entries()) {
     const { visitId, quoteId, lines, sent } = version;
     finding(out, version.digest === fingerprint({ visitId, quoteId, lines, sent }),
@@ -65,8 +75,8 @@ function checkVisit(state: State, visit: Visit, out: Finding[]): void {
     finding(out, visitId === id && quoteId === visit.quoteId,
       "COMPLETION_SCOPE", id, "完工单引用错了报价或预约");
     if (index < versions.length - 1) {
-      finding(out, !version.accepted && version.objections.length > 0,
-        "COMPLETION_HISTORY", id, "上一份完工确认单未被提出异议就已被替换");
+      finding(out, (!version.accepted && version.objections.length > 0) || returnDigests.has(version.digest),
+        "COMPLETION_HISTORY", id, "上一份完工确认单未被异议或位置退回就已被替换");
     }
     for (const line of lines) {
       finding(out, line.evidenceIds.every(key => state.evidence[key]?.visitId === id &&
@@ -75,7 +85,8 @@ function checkVisit(state: State, visit: Visit, out: Finding[]): void {
   }
   if (visit.status === "finished") {
     const latest = versions.at(-1);
-    finding(out, latest?.accepted, "FINISHED_CONSENT", id, "完工预约没有客户确认记录");
+    finding(out, Boolean(latest?.accepted) || splitSettled,
+      "FINISHED_CONSENT", id, "完工预约没有客户整单确认或全部位置签收记录");
     finding(out, hold && latest && hold.items.every(item =>
       latest.lines.find(line => line.lineId === item.code)?.quantity === item.used),
     "HOLD_ACTUAL", id, "扣减材料的数量与客户确认的施工数量不同");
@@ -129,15 +140,41 @@ function checkInvoice(state: State, invoice: Invoice, seen: Set<string>, out: Fi
   const { id, lines, credits, refunds, payments, originalCents } = invoice;
   const order = state.orders[invoice.orderId];
   const versions = order?.liveVisit ? state.field.completion[order.liveVisit] ?? [] : [];
-  const completed = versions.find(x => x.digest === invoice.completionDigest);
-  finding(out, completed?.accepted && completed.quoteId === invoice.quoteId,
-    "BILL_SOURCE", id, "账单无法回溯到同一报价的已确认完工记录");
+  const splitSegments = invoice.segments.filter(segment => segment.kind === "position");
   finding(out, originalCents === total(lines.map(line => line.cents)), "BILL_TOTAL", id, "账单原始合计不符");
+
+  if (splitSegments.length > 0) {
+    for (const segment of invoice.segments) {
+      const version = versions.find(item => item.digest === segment.digest);
+      finding(out, Boolean(version), "BILL_SOURCE", id, "账单段无法回溯到对应完工单版本");
+      if (segment.kind === "position" && order?.liveVisit) {
+        const positionState = state.field.positions[order.liveVisit]?.[segment.position];
+        const signed = positionState?.status === "accepted"
+          && positionState.decisions.some(decision => decision.kind === "accept" && decision.digest === segment.digest);
+        finding(out, Boolean(signed), "BILL_SOURCE", id, "位置账单段缺少同摘要的签收记录");
+      }
+      for (const lineId of segment.lineIds) {
+        const line = invoice.lines.find(item => item.id === lineId);
+        const quoteLine = state.quotes[invoice.quoteId]?.lines.find(item => item.id === lineId);
+        const actual = version?.lines.find(item => item.lineId === lineId);
+        finding(out, Boolean(line && quoteLine?.price.cents === line.centsPerUnit
+          && actual?.quantity === line.units && line.cents === line.centsPerUnit * line.units),
+          "BILL_TERMS", id, "账单明细偏离确认单价或位置签收数量");
+      }
+    }
+  } else {
+    const completed = versions.find(item => item.digest === invoice.completionDigest);
+    finding(out, completed?.accepted && completed.quoteId === invoice.quoteId,
+      "BILL_SOURCE", id, "账单无法回溯到同一报价的已确认完工记录");
+    for (const line of lines) {
+      const quoteLine = state.quotes[invoice.quoteId]?.lines.find(x => x.id === line.id);
+      const actual = completed?.lines.find(x => x.lineId === line.id);
+      finding(out, quoteLine?.price.cents === line.centsPerUnit && actual?.quantity === line.units &&
+        line.cents === line.centsPerUnit * line.units, "BILL_TERMS", id, "账单明细偏离确认单价或数量");
+    }
+  }
+
   for (const line of lines) {
-    const quoteLine = state.quotes[invoice.quoteId]?.lines.find(x => x.id === line.id);
-    const actual = completed?.lines.find(x => x.lineId === line.id);
-    finding(out, quoteLine?.price.cents === line.centsPerUnit && actual?.quantity === line.units &&
-      line.cents === line.centsPerUnit * line.units, "BILL_TERMS", id, "账单明细偏离确认单价或数量");
     finding(out, total(credits.filter(c => c.lineId === line.id).map(c => c.cents)) <= line.cents,
       "BILL_CREDIT", id, "项目冲减超过原始金额");
   }

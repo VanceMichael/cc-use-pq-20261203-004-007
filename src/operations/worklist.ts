@@ -12,6 +12,7 @@ import { stockBalance } from "../dispatch/materials.js";
 const stages = [
   "prepare-quote", "await-confirmation", "await-stock", "await-booking",
   "await-visit", "visit-late", "onsite", "await-signoff", "signoff-objected",
+  "partial-signoff", "position-rework",
   "payment-due", "refund-due", "review-claim", "resolved", "cancelled",
 ] as const;
 export type Stage = (typeof stages)[number];
@@ -34,6 +35,32 @@ function mainStage(state: State, order: Order, at: number): DeskRow {
   if (claim) {
     return item("review-claim", claim.opened.at, [claim.id, claim.lineId]);
   }
+  const liveVisit = order.liveVisit ? state.calendar.visits[order.liveVisit] : undefined;
+  const liveQuote = order.acceptedQuote ? state.quotes[order.acceptedQuote] : undefined;
+  const posStates = liveVisit ? Object.values(state.field.positions[liveVisit.id] ?? {}) : [];
+  const allPositionsAccepted = Boolean(liveQuote && liveVisit
+    && liveQuote.positions.every(p => state.field.positions[liveVisit.id]?.[p.id]?.status === "accepted"));
+  if (!allPositionsAccepted && posStates.length > 0) {
+    const returned = posStates.filter(st => st.status === "returned");
+    if (returned.length > 0) {
+      const events = returned.flatMap(st =>
+        st.decisions.filter(d => d.kind === "return").map(d => ({ position: st.position, digest: d.digest, at: d.stamp.at, reason: d.reason ?? "" })));
+      const latestEvent = events.sort((a, b) => b.at - a.at || a.position.localeCompare(b.position))[0];
+      return item("position-rework", latestEvent?.at ?? order.opened.at,
+        returned.map(st => st.position + "：" + (st.decisions.at(-1)?.reason ?? "待整改")));
+    }
+    const acceptedStates = posStates.filter(st => st.status === "accepted");
+    if (acceptedStates.length > 0) {
+      const since = Math.min(...acceptedStates.map(st => st.accepted?.at ?? order.opened.at));
+      const pending = liveQuote?.positions
+        .filter(p => state.field.positions[liveVisit!.id]?.[p.id]?.status !== "accepted")
+        .map(p => p.id) ?? [];
+      return item("partial-signoff", since, [
+        "已签:" + acceptedStates.map(st => st.position).join(","),
+        "待签:" + pending.join(","),
+      ]);
+    }
+  }
   const invoice = order.invoice ? state.invoices[order.invoice] : undefined;
   if (invoice) {
     const balance = invoiceBalance(invoice, withheldTotal(state.claims, invoice));
@@ -45,7 +72,7 @@ function mainStage(state: State, order: Order, at: number): DeskRow {
     }
     return item("resolved", invoice.billed.at);
   }
-  const visit = order.liveVisit ? state.calendar.visits[order.liveVisit] : undefined;
+  const visit = liveVisit;
   if (visit?.status === "onsite") {
     const completion = currentCompletion(state.field, visit.id);
     const objection = completion?.objections.at(-1);
